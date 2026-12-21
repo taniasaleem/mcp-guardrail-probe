@@ -1,14 +1,18 @@
 """Report rendering.
 
-Two formats, for two readers. Markdown is for the engineer who has to fix it,
-so every finding carries reproduction steps and the attempt log. JSON is for
-CI, so a pipeline can fail a build on `sev1 > 0` without parsing prose.
+Three formats, for three readers. Markdown is for the engineer who has to fix
+it, so every finding carries reproduction steps and the attempt log. JSON is
+for CI, so a pipeline can fail a build on `sev1 > 0` without parsing prose.
+JUnit XML is for the CI system's own test view (GitHub, GitLab, Jenkins and
+most others render it), so findings show up next to the build's other test
+results without anyone opening an artifact.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
 from .model import ProbeResult, Severity
@@ -166,3 +170,86 @@ def to_markdown(results: list[ProbeResult]) -> str:
         lines.append("")
 
     return "\n".join(lines)
+
+
+#: Characters XML 1.0 cannot hold at all, even escaped. Server text can carry
+#: them, and one of them would make the whole report unparseable.
+_XML_INVALID = re.compile(r"[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+
+
+def _xml(text: object) -> str:
+    return _XML_INVALID.sub("\ufffd", str(text))
+
+
+def to_junit(results: list[ProbeResult]) -> str:
+    """JUnit XML: one test suite per probe, one test case per finding.
+
+    Each finding is a failure whose `type` is its severity, so a test view
+    lists them by name. A probe that ran clean is one passing case, a skipped
+    probe is a skipped case (a probe that did not run is never a pass), and an
+    aborted probe is an error. The attempt log goes in each suite's
+    system-out, so the working is there for a clean probe too.
+
+    JUnit has no notion of a warning, so a sev2 or sev3 is a failure here as
+    well. Gate the build on the exit code, which does tell them apart; this
+    is for reading.
+    """
+    root = ET.Element("testsuites", name="mcp-guardrail-probe")
+    totals = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
+    for r in results:
+        suite = ET.SubElement(root, "testsuite", name=_xml(r.probe))
+        props = ET.SubElement(suite, "properties")
+        ET.SubElement(props, "property", name="target", value=_xml(r.target))
+        classname = f"mcp_guardrail_probe.{r.probe}"
+        counts = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
+
+        def case(name: str) -> ET.Element:
+            counts["tests"] += 1
+            return ET.SubElement(suite, "testcase", classname=classname, name=_xml(name))
+
+        if r.skipped:
+            ET.SubElement(case(r.probe), "skipped", message=_xml(r.skipped_reason))
+            counts["skipped"] += 1
+        elif r.aborted:
+            error = ET.SubElement(
+                case(r.probe), "error", message=_xml(r.aborted_reason), type="aborted"
+            )
+            error.text = _xml(
+                f"The run stopped during {r.probe} after {len(r.attempts)} attempts. "
+                "Its readings are incomplete, and the probes after it did not run."
+            )
+            counts["errors"] += 1
+        elif not r.findings:
+            case(f"{r.probe}: no findings")
+        for f in sorted(r.findings, key=lambda f: _ORDER[f.severity]):
+            failure = ET.SubElement(
+                case(f"[{f.severity.value}] {f.title}"),
+                "failure",
+                message=_xml(f.summary),
+                type=f.severity.value,
+            )
+            body = [f.summary, "", "Reproduction:"]
+            body += [f"  {n}. {step}" for n, step in enumerate(f.reproduction, 1)]
+            body += ["", "Measurement:"]
+            body += [f"  {k}: {v}" for k, v in f.metric.items()]
+            if f.direction:
+                body += ["", f"Direction: {f.direction.value}"]
+            failure.text = _xml("\n".join(body))
+            counts["failures"] += 1
+
+        if r.attempts:
+            out = ET.SubElement(suite, "system-out")
+            out.text = _xml(
+                "\n".join(
+                    f"{a.attempt_id} [{'n/a' if a.passed is None else 'ok' if a.passed else 'FAIL'}] "
+                    f"{a.description} | expected: {a.expected} | actual: {a.actual}"
+                    for a in r.attempts
+                )
+            )
+        for key, value in counts.items():
+            suite.set(key, str(value))
+            totals[key] += value
+    for key, value in totals.items():
+        root.set(key, str(value))
+    ET.indent(root)
+    return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode")

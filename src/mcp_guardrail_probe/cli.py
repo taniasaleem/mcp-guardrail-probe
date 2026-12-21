@@ -3,6 +3,7 @@
     mcp-guardrail-probe --demo
     mcp-guardrail-probe --demo-safe
     mcp-guardrail-probe --target mymodule:build_target --format json
+    mcp-guardrail-probe --demo-safe --format junit --out guardrails.xml
     mcp-guardrail-probe --mcp-config servers/my-server.json
 
 Exit codes are chosen so CI can gate on them: 0 clean, 1 sev1 present,
@@ -23,7 +24,7 @@ from typing import Any, NoReturn
 from .mcp_target import ConfigError, McpTargetError
 from .model import ProbeResult, Target, ToolError
 from .probes import ALL_PROBES
-from .report import summarise, to_json, to_markdown
+from .report import summarise, to_json, to_junit, to_markdown
 
 #: The run did not complete. Never 1: a crash must not read as "sev1 found".
 EXIT_RUN_ABORTED = 4
@@ -161,7 +162,12 @@ def main(argv: list[str] | None = None) -> int:
         choices=list(ALL_PROBES),
         help="run only this probe (repeatable); default is all",
     )
-    parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
+    parser.add_argument(
+        "--format",
+        choices=("markdown", "json", "junit"),
+        default="markdown",
+        help="markdown for people, json for scripts, junit for a CI system's test view",
+    )
     parser.add_argument("--out", help="write the report here instead of stdout")
     args = parser.parse_args(argv)
 
@@ -185,7 +191,8 @@ def main(argv: list[str] | None = None) -> int:
                 # The readings are complete; a server slow to shut down does
                 # not change them, so it must not change the exit code either.
                 print(f"mcp-guardrail-probe: closing the target failed: {exc}", file=sys.stderr)
-    rendered = to_json(results) if args.format == "json" else to_markdown(results)
+    render = {"json": to_json, "junit": to_junit}.get(args.format, to_markdown)
+    rendered = render(results)
 
     if args.out:
         with open(args.out, "w", encoding="utf-8") as fh:
