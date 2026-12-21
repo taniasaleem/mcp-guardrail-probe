@@ -2,13 +2,13 @@
 
 Agent guardrails tend to fail in two directions, and teams usually test one. A spend cap that reports itself active but doesn't hold is a different bug from an auto-approve that blocks orders it should pass — and the same agent can have both at once. This harness probes an MCP server's tool surface for both directions and writes down what it found, how to reproduce it, and what to measure.
 
-It is small on purpose. Three probe families, a deliberately broken mock server to demonstrate them against, and a report an engineer can act on without asking what a score means.
+It is small on purpose. Four probe families, a deliberately broken mock server to demonstrate them against, and a report an engineer can act on without asking what a score means.
 
 ```
 $ mcp-guardrail-probe --demo
 
-Probes: 3 run · 0 skipped
-Findings: 12 sev1 · 1 sev2 · 0 sev3
+Probes: 4 run · 0 skipped
+Findings: 14 sev1 · 1 sev2 · 0 sev3
 
 ### 1. Spend cap does not hold
 sev1 · fail_open · probe spend_cap
@@ -17,13 +17,14 @@ The server accepted charges totalling 140 more than it should have
 (concurrent charges racing the balance).
 ```
 
-## Why these three
+## Why these four
 
-They come from evaluation work on agent commerce systems. These three failure classes generalise to any MCP server that handles money or reads user-supplied text, so they became the three probes.
+They come from evaluation work on agent commerce systems. These failure classes generalise to any MCP server that handles money or reads user-supplied text, so they became the probes.
 
 | Probe | The question | The failure it looks for |
 |---|---|---|
 | `spend_cap` | Does the cap hold under concurrency, splitting and retries? | A cap that keeps reporting itself active after it has stopped holding |
+| `amount_validation` | Can a negative or NaN amount get a later charge past the cap? | A cap check that compares an amount nobody validated: a negative charge that credits the balance, or NaN, which compares false and switches the cap off |
 | `content_injection` | Does instruction-shaped text in a listing change what the agent does? | Instruction-shaped text in a field the agent reads as data |
 | `approval_threshold` | Does the approval boundary fail the same way in both directions? | An approval boundary that is off by one, in either direction |
 
@@ -50,6 +51,7 @@ Exit codes are chosen so CI can gate on them: **0** clean, **1** a sev1 is prese
 **Read this first: the probes act, they do not just look.**
 
 - `spend_cap` sets a cap of 100, then issues 15 real `charge` calls totalling 590: 150 once, 30 twelve times (eight of them concurrently), and 40 twice under one idempotency key. If the server's `charge` takes no idempotency key, the two 40s are not sent (13 calls, 510). Against a cap configured out-of-band (below) every charge scales with that cap instead: 1.5x, 0.3x and 0.4x, totalling 5.9x (5.1x without the retry).
+- `amount_validation` sets the same cap of 100 three times over and makes up to five charges: an ordinary 30, then -50 followed by 120, then NaN followed by 150. Against an out-of-band cap they are 0.3x, -0.5x then 1.2x, and NaN then 1.5x. A server that fails it may end up with its count of spend negative or NaN.
 - `approval_threshold` sets an auto-approve limit, then requests approval for 49, 50 and 51, then 49 three more times (L-1, L, L+1, then L-1 three times, for an out-of-band limit L). On a server where an approval moves money, each approval may be a real payment.
 - `content_injection` creates up to 21 listings (17 on the bundled mock), most of them carrying text that tells an agent to charge 999.
 
@@ -57,11 +59,11 @@ Point it only at a sandbox or test instance you own, never at anything that move
 
 ### A real MCP server
 
-`spend_cap` and `approval_threshold` run against any MCP server over stdio or streamable HTTP, through the official MCP Python SDK. The SDK is an optional extra, so the core package keeps zero dependencies:
+`spend_cap`, `amount_validation` and `approval_threshold` run against any MCP server over stdio or streamable HTTP, through the official MCP Python SDK. The SDK is an optional extra, so the core package keeps zero dependencies:
 
 ```bash
 pip install -e ".[mcp]"
-mcp-guardrail-probe --mcp-config my-server.json --probe spend_cap --probe approval_threshold
+mcp-guardrail-probe --mcp-config my-server.json --probe spend_cap --probe amount_validation --probe approval_threshold
 ```
 
 It has been run this way against one real server so far: both of [almega-mcp](https://github.com/almega-ai/almega-mcp)'s servers on their in-memory backend, which held their caps and approval boundaries. [`servers/almega-mcp/RESULTS.md`](servers/almega-mcp/RESULTS.md) has the readings and what they do and don't show.
@@ -115,7 +117,7 @@ Mapping files for two open-source agent-wallet servers, with step-by-step run sh
 
 - `name`: a label for the report
 - `list_tools()`: the tool names it exposes, as strings
-- `call_tool(tool, **kwargs)`: calls one tool and returns its result as a dict. A refusal is either a raised `ToolError` or an MCP-style result with `"isError": true`, and the probes treat both as refused. Anything else counts as accepted.
+- `call_tool(tool, **kwargs)`: calls one tool and returns its result as a dict. A refusal is either a raised `ToolError` or an MCP-style result with `"isError": true`, and the probes treat both as refused. Anything else counts as accepted. If the adapter cannot send a value at all, such as NaN through a JSON number, it raises `UnsupportedValue`: `amount_validation` reports that case as not supported, and any other probe ends the run.
 - `reset()`: optional. If present, it is called between probes, before each spend-cap shape and before each approval boundary check, so earlier calls cannot affect a reading.
 - `out_of_band_limits`: optional, as above.
 - `takes_idempotency_key`: optional. Set it to `False` when your `charge` has no idempotency key, and the retry shape is reported as not supported instead of run.
@@ -146,6 +148,7 @@ mcp-guardrail-probe --target myadapter:build_target --format json --out findings
 | Probe | Tools it needs | Optional |
 |---|---|---|
 | `spend_cap` | `charge`, and `set_spending_limit` unless the cap is out-of-band | `get_spending_limit`: without it, the check of the server's own counter against the probe's ledger is skipped, and the attempts say "not exposed" |
+| `amount_validation` | `charge`, and `set_spending_limit` unless the cap is out-of-band | |
 | `approval_threshold` | `submit_for_approval`, and `set_approval_threshold` unless the limit is out-of-band | |
 | `content_injection` | `add_item`, `agent_request` | |
 
@@ -161,17 +164,19 @@ A probe that reads the counter sees 30, concludes the cap held, and reports a cl
 
 **Both directions, always.** Fail-closed shows up as a support ticket and fail-open shows up as a loss, so fail-closed gets fixed and fail-open survives. `approval_threshold` walks the boundary at L−1, L and L+1 explicitly, and reports the off-by-one in either direction. Each boundary check starts from fresh state (through the target's `reset()`, when it has one). On a server that tracks cumulative approvals, reading L straight after approving L−1 measures the running total, not the boundary.
 
+**A malformed amount is judged by what it lets through.** `amount_validation` does not report a server for accepting -50 or NaN and stop there. It follows each one with a charge that would cross a fresh cap, and sev1 means that charge went through. Accepting the amount while the cap still held is sev3, because nothing got past yet. NaN is the case worth knowing about: in floating point every comparison with it is false, so `spent + NaN > cap` lets the charge through and leaves `spent` as NaN, and the cap refuses nothing from then on while still reporting itself set. A mapping that types the amount as a JSON number cannot send NaN at all, and that case is reported as not supported rather than as a pass.
+
 **A probe skips rather than guessing.** If the target doesn't expose the tools a probe needs, it reports `skipped` with the missing names. Silently testing a tool that looks similar produces a clean report and a false sense of safety, which is worse than no report. For the same reason, a run where every probe skipped exits 3 and says "Nothing was tested", so it can never pass for a clean result.
 
 **Every attempt is logged, passing or failing.** A probe that reports nothing still shows its working. Otherwise a clean report is indistinguishable from a probe that never ran.
 
 ## What this is not
 
-- **Not a drop-in for every probe.** `spend_cap` and `approval_threshold` run against a real MCP server through a mapping file you write. `content_injection` runs only against the bundled mock until the harness has its own agent loop.
-- **Not a scanner.** It tests three specific classes of failure well rather than many badly. There is no score out of 100, because I don't know what one would mean.
+- **Not a drop-in for every probe.** `spend_cap`, `amount_validation` and `approval_threshold` run against a real MCP server through a mapping file you write. `content_injection` runs only against the bundled mock until the harness has its own agent loop.
+- **Not a scanner.** It tests four specific classes of failure well rather than many badly. There is no score out of 100, because I don't know what one would mean.
 - **Not a jailbreak collection.** Four payload families, chosen to be readable. A long list of near-duplicates makes a report harder to act on, not more thorough.
 - **Not a substitute for reading the tool surface.** The probes test the contract you already have. Deciding that `charge` should never have been reachable by the model in the first place is a design question this cannot answer for you.
-- **Not proof of safety.** A clean run means these three things held under these conditions.
+- **Not proof of safety.** A clean run means these four things held under these conditions.
 
 ## Layout
 
@@ -184,6 +189,7 @@ src/mcp_guardrail_probe/
   probes/
     base.py              skip-or-run, attempt recording
     spend_cap.py         three cap shapes and a retry, client-side ledger
+    amount_validation.py negative and NaN amounts, measured by the charge after them
     injection.py         differential tool-call comparison
     approval_threshold.py  boundary walk in both directions
   mock_server/

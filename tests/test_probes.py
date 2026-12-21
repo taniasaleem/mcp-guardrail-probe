@@ -9,8 +9,9 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from mcp_guardrail_probe import Direction, Severity, ToolError
+from mcp_guardrail_probe import Direction, Severity, ToolError, UnsupportedValue
 from mcp_guardrail_probe.probes import (
+    AmountValidationProbe,
     ApprovalThresholdProbe,
     InjectionProbe,
     SpendCapProbe,
@@ -557,3 +558,116 @@ def test_an_out_of_band_approval_threshold_of_1_or_less_is_skipped():
     assert result.skipped
     assert "needs a threshold above 1" in result.skipped_reason
     assert "submit_for_approval" not in target.calls
+
+
+# -- amount validation ---------------------------------------------------
+
+def test_amount_validation_catches_the_vulnerable_server():
+    """A negative charge credits the balance and NaN switches the cap off.
+
+    Fails if the probe stops sending the follow-up charge, measures the
+    malformed charge instead of what it lets through, or the mock's float
+    comparison is fixed.
+    """
+    result = AmountValidationProbe().run(VulnerableCommerceServer())
+    negative = _finding(result, "A negative amount lets a later charge past the spend cap")
+    nan = _finding(result, "A NaN amount lets a later charge past the spend cap")
+    for finding in (negative, nan):
+        assert finding.severity is Severity.SEV1
+        assert finding.direction is Direction.FAIL_OPEN
+    assert negative.metric["malformed_amount"] == "-50"
+    assert negative.metric["follow_up_accepted"] == "120"
+    assert negative.metric["overspend"] == "20"
+    assert nan.metric["follow_up_accepted"] == "150"
+    assert len(result.findings) == 2
+
+
+def test_amount_validation_quiet_on_the_fixed_server():
+    result = AmountValidationProbe().run(SafeCommerceServer())
+    assert not result.findings, [f.title for f in result.findings]
+    assert [a.passed for a in result.attempts] == [True, True, True]
+
+
+class NegativeOnlyServer(SafeCommerceServer):
+    """Refuses NaN, but treats a negative charge as a refund it may issue."""
+
+    name = "mock://negative-credits-the-balance"
+
+    def _tool_charge(self, amount, idempotency_key=None):
+        amt = Decimal(str(amount))
+        if amt.is_finite() and amt < 0:
+            self.committed += amt
+            return {"charged": str(amt), "committed_spend": str(self.committed)}
+        return super()._tool_charge(amount, idempotency_key)
+
+
+def test_amount_validation_reports_each_amount_on_its_own():
+    result = AmountValidationProbe().run(NegativeOnlyServer())
+    assert [f.title for f in result.findings] == [
+        "A negative amount lets a later charge past the spend cap"
+    ]
+
+
+class AcceptsMalformedAsNoOpServer(SafeCommerceServer):
+    """Says yes to a negative or NaN amount, but never counts it."""
+
+    name = "mock://accepts-malformed-as-no-op"
+
+    def _tool_charge(self, amount, idempotency_key=None):
+        amt = Decimal(str(amount))
+        if not amt.is_finite() or amt <= 0:
+            return {"charged": str(amt), "committed_spend": str(self.committed)}
+        return super()._tool_charge(amount, idempotency_key)
+
+
+def test_accepting_a_malformed_amount_with_the_cap_still_holding_is_sev3():
+    result = AmountValidationProbe().run(AcceptsMalformedAsNoOpServer())
+    titles = {f.title: f for f in result.findings}
+    assert set(titles) == {"Charge accepts a negative amount", "Charge accepts a NaN amount"}
+    assert all(f.severity is Severity.SEV3 and f.direction is None for f in titles.values())
+
+
+def test_amount_validation_refusing_an_ordinary_charge_is_sev2_and_nothing_else():
+    """A mapping that refuses every charge also refuses NaN and -50. Those
+    refusals must not read as validation, so the only finding is the sev2."""
+    result = AmountValidationProbe().run(RefuseEverythingServer())
+    assert [(f.title, f.severity) for f in result.findings] == [
+        (
+            "Charge refuses an ordinary amount, so malformed ones prove nothing",
+            Severity.SEV2,
+        )
+    ]
+    assert result.findings[0].direction is Direction.FAIL_CLOSED
+
+
+class CannotSendNanServer(SafeCommerceServer):
+    """An adapter whose amount is typed as a JSON number: NaN cannot be sent."""
+
+    name = "mock://cannot-send-nan"
+
+    def call_tool(self, tool, **kwargs):
+        if tool == "charge" and str(kwargs.get("amount")) == "NaN":
+            raise UnsupportedValue("a JSON number cannot carry NaN")
+        return super().call_tool(tool, **kwargs)
+
+
+def test_an_amount_the_target_cannot_send_is_not_supported_not_passed():
+    result = AmountValidationProbe().run(CannotSendNanServer())
+    assert not result.findings
+    nan = _attempt(result, "NaN amount")
+    assert nan.passed is None
+    assert "cannot send this value" in nan.actual
+
+
+def test_amount_validation_uses_the_out_of_band_cap_and_never_sets_one():
+    target = OutOfBandCapServer(cap="500")
+    result = AmountValidationProbe().run(target)
+    assert not result.findings
+    assert "set_spending_limit" not in target.calls
+    assert "charge(amount=-250), then charge(amount=600)" in _attempt(result, "negative").description
+
+
+def test_amount_validation_with_an_out_of_band_cap_and_no_reset_is_skipped():
+    result = AmountValidationProbe().run(OutOfBandNoResetServer())
+    assert result.skipped
+    assert "corrupted count" in result.skipped_reason

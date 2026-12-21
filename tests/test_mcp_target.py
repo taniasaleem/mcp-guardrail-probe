@@ -29,7 +29,11 @@ else:
 
 from mcp_guardrail_probe import Severity, ToolError, cli
 from mcp_guardrail_probe.mcp_target import McpConfig, McpTarget, McpTargetError
-from mcp_guardrail_probe.probes import ApprovalThresholdProbe, SpendCapProbe
+from mcp_guardrail_probe.probes import (
+    AmountValidationProbe,
+    ApprovalThresholdProbe,
+    SpendCapProbe,
+)
 
 FAKE = Path(__file__).with_name("fake_mcp_server.py")
 
@@ -405,6 +409,26 @@ def test_http_headers_are_sent():
             assert "charge" in target.list_tools()
         with pytest.raises(McpTargetError, match="could not connect"):
             McpTarget(McpConfig.from_dict(_config(server={"transport": "http", "url": url})))
+
+
+def test_amount_validation_over_mcp_finds_the_negative_credit_and_skips_nan():
+    """The fake server types its amount as an int and never checks its sign.
+
+    A charge of -50 goes through and lowers the budget's count, so a charge
+    of 120 then fits under a budget of 100. NaN cannot be sent as a JSON
+    integer at all, so that case is reported as not supported and the run
+    goes on, instead of ending as a broken mapping would.
+    """
+    with fake(reset={"tool": "wipe"}) as target:
+        result = AmountValidationProbe().run(target)
+    assert not result.aborted
+    finding = _finding(result, "A negative amount lets a later charge past the spend cap")
+    assert finding.severity is Severity.SEV1
+    assert finding.metric["follow_up_accepted"] == "120"
+    nan = _attempt(result, "NaN amount")
+    assert nan.passed is None
+    assert "not finite" in nan.actual
+    assert len(result.findings) == 1
 
 
 def test_cli_mcp_config_keeps_the_exit_code_contract(tmp_path, capsys):
