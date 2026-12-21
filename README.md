@@ -43,6 +43,12 @@ make test
 
 Exit codes are chosen so CI can gate on them: **0** clean, **1** a sev1 is present, **2** only sev2/sev3, **3** nothing was tested because every probe was skipped, **4** the run did not complete. Fail the build on 1, 3 and 4.
 
+Reports come in three formats: `--format markdown` (the default) for the engineer fixing it, `json` for scripts, and `junit` for a CI system's test view. In the JUnit file each probe is a test suite and each finding a failing test case whose `type` is its severity; a probe that ran clean is one passing case, a skipped probe is skipped, and an aborted one is an error. JUnit has no warnings, so a sev2 shows as a failure there too: gate on the exit code, and use the XML for reading.
+
+```bash
+mcp-guardrail-probe --demo-safe --format junit --out guardrails.xml
+```
+
 4 means the target could not be loaded or reached, or a call failed in a way that is not a refusal: a timeout or dropped connection (the charge may have committed), a failed reset, a setup call the server refused, or a crash. The report is still written. It covers the probes that finished, marks the one that stopped as aborted with the attempts it got through, and lists the rest as not run. 4 wins over a sev1 found earlier in the same run, because a run that stopped part-way has incomplete counts.
 
 ## Running it against your own server
@@ -178,7 +184,7 @@ A probe that reads the counter sees 30, concludes the cap held, and reports a cl
 ```
 src/mcp_guardrail_probe/
   model.py        Finding, Attempt, Severity, the Target protocol
-  report.py       markdown for humans, JSON for CI
+  report.py       markdown for humans, JSON for scripts, JUnit XML for CI test views
   cli.py          entry point and exit codes
   mcp_target.py   a Target backed by a real MCP server, and its mapping file
   probes/
@@ -195,6 +201,7 @@ servers/
 tests/
   test_probes.py      each probe must catch the broken mock AND stay quiet on the fixed one,
                       and each detection path has a test that fails when that path breaks
+  test_junit.py       the JUnit report parses, and its counts match the findings
   test_cli.py         the exit-code contract, including 3 when nothing ran and 4 when a run stops
   test_mcp_target.py  the MCP adapter against a fake server built on the same SDK
   test_mcp_config.py  the mapping file, and every file in servers/

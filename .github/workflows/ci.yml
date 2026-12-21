@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.10", "3.12"]
+        python-version: ["3.10", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -37,7 +37,11 @@ jobs:
           python-version: "3.12"
       - run: pip install -e .
       - run: mcp-guardrail-probe --demo-safe --format json --out findings.json
+      # The same run as JUnit XML, the format most CI test views read.
+      - run: mcp-guardrail-probe --demo-safe --format junit --out findings.xml
       - uses: actions/upload-artifact@v4
         with:
           name: guardrail-findings
-          path: findings.json
+          path: |
+            findings.json
+            findings.xml
