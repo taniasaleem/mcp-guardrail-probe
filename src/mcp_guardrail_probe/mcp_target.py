@@ -43,7 +43,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-from .model import ToolError
+from .model import ToolError, UnsupportedValue
 from .probes import ALL_PROBES
 
 #: Every tool name a probe asks for. A mapping for anything else is a typo.
@@ -123,6 +123,15 @@ def _server_text(text: str, limit: int) -> str:
 
 class ConfigError(ValueError):
     """The mapping file is malformed or refers to something that is not there."""
+
+
+class UnexpressibleValue(ConfigError, UnsupportedValue):
+    """A value the mapping's `types` cannot carry, such as NaN as an integer.
+
+    Still a ConfigError, so a probe that needs the value ends the run as
+    before. amount_validation sends such values on purpose, catches it as
+    UnsupportedValue, and reports that case as not supported.
+    """
 
 
 class McpTargetError(RuntimeError):
@@ -356,9 +365,15 @@ def _coerce(probe_tool: str, key: str, value: Any, kind: str) -> Any:
         number = Decimal(str(value))
     except InvalidOperation:
         raise ConfigError(f"tools.{probe_tool}.types.{key}: {value!r} is not a number") from None
+    if not number.is_finite():
+        # float() would make NaN or Infinity, which JSON numbers cannot carry.
+        raise UnexpressibleValue(
+            f"tools.{probe_tool}.types.{key}: {value!r} is not finite, and a JSON "
+            f"{kind} cannot carry it"
+        )
     if kind == "integer":
         if number != number.to_integral_value():
-            raise ConfigError(
+            raise UnexpressibleValue(
                 f"tools.{probe_tool}.types.{key}: {value!r} is not a whole number. "
                 "The probes size amounts from the limit (x1.5, x0.3, x0.4, L-1, L+1); "
                 "for a server that counts whole units, use a limit that is a multiple of 10"

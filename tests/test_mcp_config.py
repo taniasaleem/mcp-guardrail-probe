@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from mcp_guardrail_probe import ToolError
+from mcp_guardrail_probe import ToolError, UnsupportedValue
 from mcp_guardrail_probe.mcp_target import ConfigError, McpConfig, ToolMapping, parse_result
 
 STDIO = {"transport": "stdio", "command": "my-server"}
@@ -127,6 +127,23 @@ def test_integer_type_refuses_to_round_a_fractional_amount():
     mapping = ToolMapping.parse("charge", {"types": {"amount": "integer"}})
     with pytest.raises(ConfigError, match="whole number"):
         mapping.arguments("charge", {"amount": "1.5"})
+
+
+@pytest.mark.parametrize("kind", ["number", "integer"])
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity"])
+def test_a_json_number_cannot_carry_nan_or_infinity(kind, value):
+    """float() would send NaN, which is not JSON. amount_validation catches
+    this as UnsupportedValue and reports the case as not supported; any other
+    probe still ends the run, because it is also a ConfigError."""
+    mapping = ToolMapping.parse("charge", {"types": {"amount": kind}})
+    with pytest.raises(ConfigError, match="not finite") as exc:
+        mapping.arguments("charge", {"amount": value})
+    assert isinstance(exc.value, UnsupportedValue)
+
+
+def test_a_string_type_sends_nan_as_text():
+    mapping = ToolMapping.parse("charge", {"types": {"amount": "string"}})
+    assert mapping.arguments("charge", {"amount": "NaN"}) == {"amount": "NaN"}
 
 
 def test_refuse_when_rules():

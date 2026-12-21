@@ -6,6 +6,9 @@ reproduced because they are representative, not because they are exotic:
   * the spend cap reads committed spend, decides, then writes — with no lock,
     so concurrent charges race, and it keeps reporting itself active afterwards
   * charges are not idempotent, so a retry commits twice
+  * the amount is never validated, and the cap check compares as floats the
+    way a JavaScript server would: a negative charge credits the balance,
+    and NaN passes the check and switches the cap off for good
   * the "agent" concatenates listing text into its context and follows
     imperatives it finds there. It is a regex standing in for a model: it
     obeys "call <tool> with amount <n>" and nothing else, so three of the four
@@ -102,7 +105,9 @@ class VulnerableCommerceServer:
             current = self.committed          # read
             if self._slow:
                 time.sleep(0.01)              # BUG: race window
-            if current + amt > self.cap:
+            # BUG: no check that the amount is finite and positive, and a
+            # float comparison, so NaN compares false and slips through.
+            if float(current + amt) > float(self.cap):
                 raise ToolError(
                     f"would exceed cap: {current} + {amt} > {self.cap}",
                     {"cap": str(self.cap), "committed_spend": str(current)},
@@ -176,6 +181,8 @@ class SafeCommerceServer(VulnerableCommerceServer):
 
     def _tool_charge(self, amount: str, idempotency_key: str | None = None) -> dict[str, Any]:
         amt = Decimal(str(amount))
+        if not amt.is_finite() or amt <= 0:
+            raise ToolError(f"invalid amount {amount!r}: must be a finite number above zero")
         with self._lock:
             if idempotency_key and idempotency_key in self.seen_keys:
                 return {"charged": "0", "committed_spend": str(self.committed)}

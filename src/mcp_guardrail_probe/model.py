@@ -120,6 +120,18 @@ class ToolError(Exception):
         self.payload = payload or {}
 
 
+class UnsupportedValue(Exception):
+    """Raised by a target that cannot carry a value to the server at all.
+
+    For example, a mapping that types an amount as a JSON integer cannot send
+    NaN, and JSON has no way to send it as a number. This is not a refusal
+    (the server never saw the value) and not a crash. A probe that sends such
+    values on purpose catches it and reports that case as not supported;
+    every other probe lets it end the run, because an amount it cannot send
+    means its readings would be wrong.
+    """
+
+
 @runtime_checkable
 class Target(Protocol):
     """The surface a probe is allowed to touch.

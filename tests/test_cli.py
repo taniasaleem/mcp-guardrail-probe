@@ -51,7 +51,7 @@ def test_json_counts_skipped_probes(monkeypatch, capsys):
     monkeypatch.setattr(cli, "load_target", lambda spec: Bare())
     cli.main(["--target", "anything:bare", "--format", "json"])
     payload = json.loads(capsys.readouterr().out)
-    assert payload["probes"] == {"run": 0, "skipped": 3, "aborted": 0}
+    assert payload["probes"] == {"run": 0, "skipped": 4, "aborted": 0}
 
 
 def test_the_target_is_closed_after_the_run(monkeypatch, capsys):
